@@ -59,8 +59,9 @@ reference / redeploying from scratch if ever needed.
 ## What the Worker learns, and what it costs
 
 **KV keys.** `latest` (snapshot), `geometry` (cached roads, 4×/day),
-`staleness` (unchanged-reading streaks), `state` (`{v, baselines, slot}`:
-free-flow estimates plus the typical-speed slot being learned), and 96
+`staleness` (unchanged-reading streaks), `state` (`{v, baselines, slot, ticks}`:
+free-flow estimates, the typical-speed slot being learned, and the last tick
+each cron handled), and 96
 `profile:wd:HHMM` / `profile:we:HHMM` keys, one per finished slot, each
 written once as its slot ends. `baselines` is the pre-`state` location: read
 once to migrate if `state` is absent, never written again.
@@ -77,7 +78,31 @@ estimate that takes weeks to heal.
 (latest, state, staleness) = 864, + 48 slot flushes, + 4 geometry =
 **916/day**, 84 spare; each `/refresh` costs 4. The 5-minute cron skips the
 four minutes the geometry cron also fires (00/06/12/18 UTC), which used to
-double the tick.
+double the tick. Cloudflare also sometimes delivers one scheduled tick twice,
+or late; a tick no newer than the last one its cron handled is skipped (logged
+as "already handled"), which saves its 3+ writes. Two runs that overlap in
+time can't be caught that way, so a day can still land a few writes over 916.
+
+**Frozen feed.** If the feed keeps answering but its newest measurement
+(`common_measurement_timestamp`) is more than 30 minutes old, the tick still
+publishes `latest` (so the app can say the feed is stuck) but learns nothing
+and writes neither `state` nor `staleness`: one write a tick instead of three,
+logged as `Feed frozen: …`. The slot being learned is handed over by the first
+tick after the feed moves again, as after any run of bad ticks. A feed that is
+broken outright (too few paths or live readings) is still refused entirely.
+
+**Frozen-feed email alerts** (optional). One email when the feed has been
+frozen 30+ minutes, one when it has then been moving for 30 minutes. A Worker
+can't send mail itself, so it triggers `feed_alert.yml` in the
+traffic-control-room repo (GitHub `workflow_dispatch`), which sends it with
+that project's Gmail secrets. Off until you add a **secret**
+`ALERT_GITHUB_TOKEN` (Worker → Settings → Variables and Secrets): a
+fine-grained GitHub token limited to the traffic-control-room repo with
+*Actions: Read and write*. Without it the Worker reads, writes and sends
+nothing for this. State is one KV value, `alert`, written only on a change
+(about three writes per incident). A broken-feed tick (refused) changes
+nothing; a feed that moves once and stalls again can send "recovered" and,
+30+ minutes later, "frozen" again, since both use the same 30-minute line.
 
 **Tests.** `node --test "worker/test/*.test.mjs"` from the repo root (Node ≥ 22,
 which expands the glob itself, so it works in PowerShell too; no packages).

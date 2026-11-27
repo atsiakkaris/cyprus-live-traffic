@@ -549,15 +549,18 @@ async function readBaselines(env) {
 //
 //   { v: 1,
 //     baselines: { [pathId]: [freeFlowKmh, samples] },
-//     slot: { key, paths: { [pathId]: [typicalKmh, samples] } } | null }
+//     slot: { key, paths: { [pathId]: [typicalKmh, samples] } } | null,
+//     ticks: { [cron]: scheduledTimeMs } }
 //
 // `slot` is the typical-speed profile slot currently being learned (null
 // until the first tick); finished slots are written once each to their own
-// "profile:<slot key>" key.
+// "profile:<slot key>" key. `ticks` is the scheduled time of the last tick
+// each cron handled, so a tick the platform delivers twice is only run once
+// (see isRepeatTick).
 const STATE_KEY = "state";
 
 function emptyState() {
-  return { v: 1, baselines: {}, slot: null };
+  return { v: 1, baselines: {}, slot: null, ticks: {} };
 }
 
 function isPlainObject(v) {
@@ -577,7 +580,13 @@ function parseState(raw) {
   if (slot !== null && !(isPlainObject(slot) && typeof slot.key === "string" && isPlainObject(slot.paths))) {
     return null;
   }
-  return { v: 1, baselines: s.baselines, slot };
+  const ticks = {};
+  if (isPlainObject(s.ticks)) {
+    for (const [cron, ms] of Object.entries(s.ticks)) {
+      if (typeof ms === "number" && Number.isFinite(ms)) ticks[cron] = ms;
+    }
+  }
+  return { v: 1, baselines: s.baselines, slot, ticks };
 }
 
 async function readState(env) {
@@ -943,7 +952,11 @@ async function loadVmsInventory(env) {
 // latter itself: learned state must only be persisted alongside a snapshot
 // that passes the health checks, so that a broken upstream feed can't quietly
 // teach every road a wrong idea of normal. storeIfHealthy owns all the writes.
-async function buildSnapshot(env, { refreshGeometry = false, nowMs = Date.now() } = {}) {
+// `knownState` is a state the caller has already read (the scheduled handler
+// reads it first to spot repeat ticks); `recordCron` is the cron whose tick
+// this is, noted in the returned state. /refresh passes neither: it isn't a
+// scheduled tick and must not stop the next real one.
+async function buildSnapshot(env, { refreshGeometry = false, nowMs = Date.now(), knownState = null, recordCron = null } = {}) {
   const [geometry, liveText, alertsRaw, jams, situations, vmsInventory, vmsLive, prevState, prevStaleness] = await Promise.all([
     refreshGeometry ? fetchAndCacheGeometry(env) : loadGeometry(env),
     fetchText(LIVE_URL),
@@ -952,7 +965,7 @@ async function buildSnapshot(env, { refreshGeometry = false, nowMs = Date.now() 
     FETCH_EVENTS ? fetchAndParse(SITUATION_URL, parseSituations, "SituationPublication") : Promise.resolve([]),
     FETCH_VMS ? (refreshGeometry ? fetchAndCacheVmsInventory(env) : loadVmsInventory(env)) : Promise.resolve([]),
     FETCH_VMS ? fetchAndParse(VMS_URL, parseVmsStatus, "VmsPublication") : Promise.resolve([]),
-    readState(env),
+    knownState || readState(env),
     readStaleness(env),
   ]);
 
@@ -973,7 +986,14 @@ async function buildSnapshot(env, { refreshGeometry = false, nowMs = Date.now() 
     paths.push({ id: pid, name: geo.name, coords: geo.coords, ...liveData });
   }
 
-  const baselines = updateBaselines(prevState.baselines, paths);
+  // A feed that answers 200 but has stopped producing new measurements looks
+  // healthy to unhealthyReason (the paths and readings are all there), yet
+  // every tick would feed the same old readings to the learned state and the
+  // streak counters as if they were new. While frozen, nothing is learned and
+  // storeIfHealthy writes only the snapshot.
+  const frozen = isFeedFrozen(modeMeasuredAt(paths), nowMs);
+
+  const baselines = frozen ? prevState.baselines : updateBaselines(prevState.baselines, paths);
   for (const p of paths) {
     const b = baselines[p.id];
     // Null until warmed up — the app treats that as "no baseline, use the
@@ -995,7 +1015,7 @@ async function buildSnapshot(env, { refreshGeometry = false, nowMs = Date.now() 
     flush = slotState;
     slotState = { key: slot.key, paths: await readSlot(env, slot.key) };
   }
-  const slotPaths = updateProfile(slotState.paths, paths);
+  const slotPaths = frozen ? slotState.paths : updateProfile(slotState.paths, paths);
   for (const p of paths) {
     const s = slotPaths[p.id];
     // Null until warmed up, like free_flow_kmh: the app shows nothing for it.
@@ -1011,7 +1031,7 @@ async function buildSnapshot(env, { refreshGeometry = false, nowMs = Date.now() 
   // guessed-at boolean, so a few days of real /latest.json polls can show
   // the actual distribution before anything picks a threshold again.
   const now = new Date().toISOString();
-  const staleness = updateStaleness(prevStaleness, paths, now);
+  const staleness = frozen ? prevStaleness : updateStaleness(prevStaleness, paths, now);
   for (const p of paths) {
     const s = staleness[p.id];
     p.unchanged_ticks = s ? s[3] : 0;
@@ -1052,10 +1072,28 @@ async function buildSnapshot(env, { refreshGeometry = false, nowMs = Date.now() 
 
   return {
     snapshot,
-    state: { v: 1, baselines, slot: { key: slot.key, paths: slotPaths } },
+    state: {
+      v: 1,
+      baselines,
+      slot: { key: slot.key, paths: slotPaths },
+      ticks: recordCron ? { ...prevState.ticks, [recordCron]: nowMs } : prevState.ticks,
+    },
     flush,
     staleness,
+    frozen,
   };
+}
+
+// How long the feed's newest measurement may lag before the feed counts as
+// frozen. Its bulk timestamp normally advances every tick; 30 minutes is six
+// missed updates, well past a blip.
+const FEED_FROZEN_AFTER_MS = 30 * 60000;
+
+// `measuredAt` is the feed's own timestamp string (null when it has none, in
+// which case there is nothing to judge by and the feed is treated as live).
+function isFeedFrozen(measuredAt, nowMs) {
+  const t = Date.parse(measuredAt);
+  return Number.isFinite(t) && nowMs - t > FEED_FROZEN_AFTER_MS;
 }
 
 function modeMeasuredAt(paths) {
@@ -1145,11 +1183,24 @@ function unhealthyReason(snapshot) {
 // healthy tick simply tries again; and a failed `state` write after a good
 // flush just re-writes the same slot next time. Either way nothing is lost.
 // Empty slots aren't written (nothing to keep, and a write is a scarce thing).
-async function storeIfHealthy(env, snapshot, state, staleness, flush = null) {
+//
+// A frozen feed (see isFeedFrozen) is stored too, so the app keeps its "feed
+// stuck" label current, but only the snapshot: the learned state, the streak
+// counters and any slot hand-over wait for the feed to move again, when the
+// first live tick does the hand-over exactly as after a run of bad ticks.
+async function storeIfHealthy(env, snapshot, state, staleness, flush = null, frozen = false) {
   const reason = unhealthyReason(snapshot);
   if (reason) {
     console.error(`Refusing to store suspicious snapshot: ${reason} (upstream likely broken)`);
     return reason;
+  }
+  if (frozen) {
+    console.log(
+      `Feed frozen: newest measurement ${snapshot.common_measurement_timestamp} — ` +
+      `learning paused, only the snapshot is written`
+    );
+    await env.TRAFFIC_KV.put("latest", JSON.stringify(snapshot));
+    return null;
   }
   if (flush && Object.keys(flush.paths).length > 0) {
     await env.TRAFFIC_KV.put(PROFILE_KEY_PREFIX + flush.key, JSON.stringify(flush.paths));
@@ -1181,6 +1232,101 @@ function coincidesWithGeometryCron(ms) {
   return d.getUTCMinutes() === 0 && d.getUTCHours() % 6 === 0;
 }
 
+// --- Frozen-feed alerts -----------------------------------------------------
+//
+// One email when the feed has been frozen (see isFeedFrozen) and another once
+// it has been moving again for 30 minutes. A Worker can't speak SMTP, so the
+// alert is a GitHub Actions workflow_dispatch on the traffic-control-room repo,
+// whose feed_alert.yml sends the mail with that project's existing Gmail
+// secrets. Off unless the ALERT_GITHUB_TOKEN secret is set (a fine-grained
+// token with Actions: read and write on that repo) — nothing is read, written
+// or sent without it.
+//
+// The only memory is one small KV value, "alert", written on a change only:
+// a freeze or recovery costs about three writes, an ordinary tick none.
+//   { frozenNotified: bool, freshSinceMs: number | null }
+// `freshSinceMs` is when the feed first moved again after the freeze email;
+// a new freeze before the 30 minutes are up clears it and sends nothing new,
+// since the last email already said the feed was frozen.
+const ALERT_KEY = "alert";
+const ALERT_REPO = "atsiakkaris/traffic-control-room";
+const ALERT_WORKFLOW = "feed_alert.yml";
+const ALERT_RECOVERED_AFTER_MS = 30 * 60000;
+
+async function readAlertState(env) {
+  const raw = await env.TRAFFIC_KV.get(ALERT_KEY);
+  try {
+    const a = raw ? JSON.parse(raw) : null;
+    if (isPlainObject(a)) {
+      return {
+        frozenNotified: a.frozenNotified === true,
+        freshSinceMs: typeof a.freshSinceMs === "number" && Number.isFinite(a.freshSinceMs) ? a.freshSinceMs : null,
+      };
+    }
+  } catch (e) {
+    // fall through: an unreadable value just means "no alert outstanding"
+  }
+  return { frozenNotified: false, freshSinceMs: null };
+}
+
+async function sendFeedAlert(env, kind, detail) {
+  const res = await fetch(`https://api.github.com/repos/${ALERT_REPO}/actions/workflows/${ALERT_WORKFLOW}/dispatches`, {
+    method: "POST",
+    headers: {
+      Accept: "application/vnd.github+json",
+      Authorization: `Bearer ${env.ALERT_GITHUB_TOKEN}`,
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "cyprus-live-traffic-worker",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ ref: "main", inputs: { kind, detail } }),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (res.status !== 204) throw new Error(`GitHub dispatch returned HTTP ${res.status}`);
+}
+
+// Called after a tick that was stored (a refused one says nothing about the
+// feed's timestamp). Never throws: a failed alert must not fail the tick. The
+// state is written only after the mail was handed over, so a failed dispatch
+// is retried on the next tick (a failed write after a sent one repeats it).
+async function updateFeedAlert(env, frozen, snapshot, nowMs) {
+  if (!env.ALERT_GITHUB_TOKEN) return;
+  try {
+    const alert = await readAlertState(env);
+    let next = null;
+    if (frozen) {
+      if (!alert.frozenNotified) {
+        const ageMin = Math.round((nowMs - Date.parse(snapshot.common_measurement_timestamp)) / 60000);
+        await sendFeedAlert(env, "frozen", `newest measurement ${snapshot.common_measurement_timestamp}, ${ageMin} min old`);
+        next = { frozenNotified: true, freshSinceMs: null };
+      } else if (alert.freshSinceMs !== null) {
+        next = { frozenNotified: true, freshSinceMs: null };
+      }
+    } else if (alert.frozenNotified) {
+      if (alert.freshSinceMs === null) {
+        next = { frozenNotified: true, freshSinceMs: nowMs };
+      } else if (nowMs - alert.freshSinceMs >= ALERT_RECOVERED_AFTER_MS) {
+        await sendFeedAlert(env, "recovered", `moving again since ${new Date(alert.freshSinceMs).toISOString()}`);
+        next = { frozenNotified: false, freshSinceMs: null };
+      }
+    }
+    if (next) await env.TRAFFIC_KV.put(ALERT_KEY, JSON.stringify(next));
+  } catch (e) {
+    console.error(`Feed alert failed: ${e.message}`);
+  }
+}
+
+// A repeat is a tick scheduled no later than the last one its cron handled —
+// the same tick delivered again, or an old one delivered after a newer one.
+// Only repeats within an hour count: a stored time further ahead than that
+// can't be a delivery delay, so it is ignored rather than allowed to stop
+// the cron until the clock catches up.
+const REPEAT_WINDOW_MS = 60 * 60000;
+
+function isRepeatTick(lastMs, nowMs) {
+  return typeof lastMs === "number" && lastMs >= nowMs && lastMs - nowMs < REPEAT_WINDOW_MS;
+}
+
 export default {
   async scheduled(event, env) {
     const nowMs = tickTimeMs(event);
@@ -1209,12 +1355,30 @@ export default {
         put: (key, ...a) => (putKeys.push(key), kv.put(key, ...a)),
       },
     };
+    // The platform sometimes delivers one scheduled tick twice, minutes apart
+    // (seen in the logs: same scheduledTime, two complete runs). The second
+    // would cost another three or more KV writes and count one reading twice
+    // in the learned state, so a tick no newer than the last one this cron
+    // handled is skipped. Two runs that overlap in time both read the old
+    // state first, so this can't catch those — KV has no compare-and-set.
+    const prevState = await readState(counted);
+    if (isRepeatTick(prevState.ticks[event.cron], nowMs)) {
+      console.log(
+        `Skipping the "${event.cron}" tick at ${new Date(nowMs).toISOString()} ` +
+        `(scheduledTime=${event.scheduledTime}): already handled up to ` +
+        `${new Date(prevState.ticks[event.cron]).toISOString()}`
+      );
+      return;
+    }
     try {
-      const { snapshot, state, flush, staleness } = await buildSnapshot(counted, {
+      const { snapshot, state, flush, staleness, frozen } = await buildSnapshot(counted, {
         refreshGeometry: event.cron === GEOMETRY_CRON,
         nowMs,
+        knownState: prevState,
+        recordCron: event.cron,
       });
-      await storeIfHealthy(counted, snapshot, state, staleness, flush);
+      const refused = await storeIfHealthy(counted, snapshot, state, staleness, flush, frozen);
+      if (!refused) await updateFeedAlert(counted, frozen, snapshot, nowMs);
     } finally {
       console.log(`KV puts this tick: ${putKeys.length} [${putKeys.join(", ")}]`);
     }
@@ -1232,8 +1396,8 @@ export default {
         return new Response("Unauthorized", { status: 401 });
       }
       console.log(`GET /refresh from ${describeCaller(request)}`);
-      const { snapshot, state, flush, staleness } = await buildSnapshot(env, { refreshGeometry: true });
-      const reason = await storeIfHealthy(env, snapshot, state, staleness, flush);
+      const { snapshot, state, flush, staleness, frozen } = await buildSnapshot(env, { refreshGeometry: true });
+      const reason = await storeIfHealthy(env, snapshot, state, staleness, flush, frozen);
       if (reason) {
         return new Response(
           JSON.stringify({ error: `Upstream returned a suspiciously broken feed (${reason}) — last good snapshot kept.`, ...snapshot }),

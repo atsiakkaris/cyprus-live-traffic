@@ -63,6 +63,13 @@ function liveXml(ids, speedOf, measuredAt) {
     .join('\n');
 }
 
+// The simulated "now" the fake feed measures against: runTick sets it to each
+// tick's scheduled time and withWorld resets it to the real clock (for
+// /refresh, which runs at Date.now()). A feed that is merely live reports its
+// newest measurement a minute before this; set `measuredAt` on the upstream
+// to simulate one that has stopped moving.
+export const clock = { ms: Date.now() };
+
 // Serves the upstream feeds the Worker fetches. `speedOf(id)` decides each
 // path's reading: a number, -1 (dead sensor), null (block without a speed), or
 // undefined (path missing from the live feed). Waze and situations are empty.
@@ -70,7 +77,7 @@ export class FakeUpstream {
   constructor(ids, speedOf = () => 50) {
     this.ids = ids;
     this.speedOf = speedOf;
-    this.measuredAt = '2026-10-14T10:00:00.0000000Z';
+    this._measuredAt = null; // null: follow the clock
     this.live = { status: 200 }; // override status to simulate an upstream error
     this.situationsXml = EMPTY_FEED; // body served for SituationPublication
     this.wazeAlertsXml = EMPTY_FEED; // body served for waze_alerts
@@ -79,13 +86,28 @@ export class FakeUpstream {
     this.vmsTable = { status: 200 }; // override status to simulate an upstream error
     this.vmsLive = { status: 200 };
     this.requests = [];
+    this.dispatches = []; // GitHub workflow_dispatch calls ({ url, init })
+    this.dispatchStatus = 204; // what GitHub answers; 204 is success
     this._original = null;
+  }
+
+  get measuredAt() {
+    return this._measuredAt ?? new Date(clock.ms - 60000).toISOString();
+  }
+
+  set measuredAt(value) {
+    this._measuredAt = value;
   }
 
   install() {
     this._original = globalThis.fetch;
-    globalThis.fetch = async (url) => {
+    globalThis.fetch = async (url, init) => {
       const u = String(url);
+      if (u.startsWith('https://api.github.com/')) {
+        this.dispatches.push({ url: u, init });
+        if (this.dispatchStatus === 'throw') throw new Error('network down');
+        return { ok: this.dispatchStatus < 300, status: this.dispatchStatus, text: async () => '' };
+      }
       this.requests.push(u);
       let status = 200;
       let body = EMPTY_FEED;
@@ -133,7 +155,13 @@ export function seedGeometry(kv, ids) {
 }
 
 // Run one scheduled invocation the way the runtime would.
-export async function runTick(w, env, { cron = CRON_5MIN, scheduledTime = Date.now() } = {}) {
+// Without an explicit scheduledTime each call gets one later than the last, as
+// real ticks do — two calls in the same millisecond would otherwise look like
+// the same tick delivered twice, which the Worker skips.
+let lastDefaultTime = 0;
+export async function runTick(w, env, { cron = CRON_5MIN, scheduledTime } = {}) {
+  if (scheduledTime === undefined) scheduledTime = lastDefaultTime = Math.max(Date.now(), lastDefaultTime + 1);
+  clock.ms = scheduledTime < 1e11 ? scheduledTime * 1000 : scheduledTime; // seconds or milliseconds, as the Worker accepts
   await w.default.scheduled({ cron, scheduledTime }, env);
 }
 
@@ -142,6 +170,7 @@ export async function runTick(w, env, { cron = CRON_5MIN, scheduledTime = Date.n
 // restores the globals, even when `fn` throws.
 export async function withWorld({ kv = new MockKV(), speedOf = () => 70, ids = pathIds(60) } = {}, fn) {
   seedGeometry(kv, ids);
+  clock.ms = Date.now();
   const upstream = new FakeUpstream(ids, speedOf).install();
   const con = captureConsole();
   try {
