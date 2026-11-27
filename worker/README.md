@@ -95,7 +95,8 @@ broken outright (too few paths or live readings) is still refused entirely.
 frozen 30+ minutes, one when it has then been moving for 30 minutes. A Worker
 can't send mail itself, so it triggers `feed_alert.yml` in the
 traffic-control-room repo (GitHub `workflow_dispatch`), which sends it with
-that project's Gmail secrets. Off until you add a **secret**
+that project's Gmail sender; the recipients are that repo's `NOTIFICATIONS_LIST`
+variable or secret. Times are Cyprus time, spans `dd:hh:mm`. Off until you add a **secret**
 `ALERT_GITHUB_TOKEN` (Worker → Settings → Variables and Secrets): a
 fine-grained GitHub token limited to the traffic-control-room repo with
 *Actions: Read and write*. Without it the Worker reads, writes and sends

@@ -1269,6 +1269,18 @@ async function readAlertState(env) {
   return { frozenNotified: false, freshSinceMs: null };
 }
 
+// "2026-11-26 23:42" in Cyprus time, and a span as dd:hh:mm (days:hours:minutes).
+function cyprusTime(ms) {
+  const c = nicosiaClock(ms);
+  return `${ymd(c.year, c.month, c.day)} ${String(c.hour).padStart(2, "0")}:${String(c.minute).padStart(2, "0")}`;
+}
+
+function ddhhmm(ms) {
+  const total = Math.max(0, Math.floor(ms / 60000));
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(Math.floor(total / 1440))}:${pad(Math.floor((total % 1440) / 60))}:${pad(total % 60)}`;
+}
+
 async function sendFeedAlert(env, kind, detail) {
   const res = await fetch(`https://api.github.com/repos/${ALERT_REPO}/actions/workflows/${ALERT_WORKFLOW}/dispatches`, {
     method: "POST",
@@ -1296,8 +1308,12 @@ async function updateFeedAlert(env, frozen, snapshot, nowMs) {
     let next = null;
     if (frozen) {
       if (!alert.frozenNotified) {
-        const ageMin = Math.round((nowMs - Date.parse(snapshot.common_measurement_timestamp)) / 60000);
-        await sendFeedAlert(env, "frozen", `newest measurement ${snapshot.common_measurement_timestamp}, ${ageMin} min old`);
+        const measuredMs = Date.parse(snapshot.common_measurement_timestamp);
+        await sendFeedAlert(
+          env,
+          "frozen",
+          `Frozen since ${cyprusTime(measuredMs)} (Cyprus time), for ${ddhhmm(nowMs - measuredMs)} (dd:hh:mm)`
+        );
         next = { frozenNotified: true, freshSinceMs: null };
       } else if (alert.freshSinceMs !== null) {
         next = { frozenNotified: true, freshSinceMs: null };
@@ -1306,7 +1322,11 @@ async function updateFeedAlert(env, frozen, snapshot, nowMs) {
       if (alert.freshSinceMs === null) {
         next = { frozenNotified: true, freshSinceMs: nowMs };
       } else if (nowMs - alert.freshSinceMs >= ALERT_RECOVERED_AFTER_MS) {
-        await sendFeedAlert(env, "recovered", `moving again since ${new Date(alert.freshSinceMs).toISOString()}`);
+        await sendFeedAlert(
+          env,
+          "recovered",
+          `Moving again since ${cyprusTime(alert.freshSinceMs)} (Cyprus time), for ${ddhhmm(nowMs - alert.freshSinceMs)} (dd:hh:mm)`
+        );
         next = { frozenNotified: false, freshSinceMs: null };
       }
     }

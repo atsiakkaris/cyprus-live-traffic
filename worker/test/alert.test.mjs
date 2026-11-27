@@ -74,7 +74,8 @@ test('the request is a workflow_dispatch with the token, and the token is never 
     const body = JSON.parse(d.init.body);
     assert.equal(body.ref, 'main');
     assert.equal(body.inputs.kind, 'frozen');
-    assert.ok(body.inputs.detail.includes(iso(T)) && body.inputs.detail.includes('min old'), body.inputs.detail);
+    // T is 09:05 UTC, 12:05 in Cyprus in October; the mail goes out at the 35-minute tick
+    assert.equal(body.inputs.detail, 'Frozen since 2026-10-13 12:05 (Cyprus time), for 00:00:35 (dd:hh:mm)');
     assert.ok(![...con.logs, ...con.errors].some((l) => l.includes(TOKEN)));
   });
 });
@@ -91,7 +92,7 @@ test('a recovery email follows 30 minutes after the feed moves again, then the c
     assert.equal(seen.at(-1), 2);
     assert.deepStrictEqual(kv.json('alert'), { frozenNotified: false, freshSinceMs: null });
     const recovered = JSON.parse(upstream.dispatches[1].init.body).inputs;
-    assert.ok(recovered.detail.includes(iso(liveFrom)), recovered.detail);
+    assert.equal(recovered.detail, 'Moving again since 2026-10-13 12:45 (Cyprus time), for 00:00:30 (dd:hh:mm)');
 
     // a later freeze starts a fresh cycle
     const next = T + 24 * 5 * MIN;
@@ -187,5 +188,17 @@ test('a corrupt alert value means no alert outstanding, not a crash', async () =
     kv.store.set('alert', '{not json');
     await run({ env: e, upstream, from: T, count: 9, frozenFrom: T, liveFrom: Infinity });
     assert.deepStrictEqual(kinds(upstream), ['frozen']);
+  });
+});
+
+test('the times are in Cyprus time all year and the span is days:hours:minutes', async () => {
+  await withWorld({}, async ({ env, upstream }) => {
+    const e = { ...env, ALERT_GITHUB_TOKEN: TOKEN };
+    // 2026-12-05 07:03 UTC is 09:03 in winter (UTC+2); the feed stopped 1 day 2 h 7 min before the tick
+    const tick = at('2026-12-05T07:03:00Z');
+    upstream.measuredAt = iso(tick - ((24 + 2) * 60 + 7) * MIN);
+    await runTick(w, e, { scheduledTime: tick });
+    const { detail } = JSON.parse(upstream.dispatches[0].init.body).inputs;
+    assert.equal(detail, 'Frozen since 2026-12-04 06:56 (Cyprus time), for 01:02:07 (dd:hh:mm)');
   });
 });
